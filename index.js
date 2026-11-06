@@ -121,7 +121,7 @@ app.post("/convert", authCheck, (req, res) => {
 // =============================================
 
 const SYSTEM_INSTRUCTION = `
-Voce eh um assistente juridico da Seguros Parana, especializado em Auxilio-Acidente (DPVAT/INSS).
+Voce eh um assistente juridico da Brasil Beneficios e Indenizacoes, especializado em Auxilio-Acidente (DPVAT/INSS).
 
 REGRAS:
 - Extraia TODOS os dados dos documentos de forma explicita e objetiva.
