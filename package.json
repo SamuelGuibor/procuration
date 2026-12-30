@@ -2,13 +2,13 @@
   "name": "docx-converter",
   "version": "1.0.0",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
-    "express": "^5.2.1",
-    "libreoffice-convert": "^1.6.0"
+    "express": "^5.2.1"
   }
 }

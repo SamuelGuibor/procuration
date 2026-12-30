@@ -1,7 +1,7 @@
 require("dotenv").config();
 
 const express = require("express");
-const libre = require("libreoffice-convert");
+const { convertDocx, cleanTemp, stats } = require("./convert");
 const Anthropic = require("@anthropic-ai/sdk");
 const cors = require('cors');
 const app = express();
@@ -11,8 +11,6 @@ const API_KEY = process.env.CONVERTER_API_KEY || "";
 // Aceita CLAUDE_API_KEY (nome custom usado neste projeto) ou ANTHROPIC_API_KEY
 // (nome padrão lido pelo SDK). Damos prioridade ao Anthropic padrão.
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-
-console.log("Configurações:", ANTHROPIC_API_KEY);
 
 // 15/09/2026: roteiro/IA passa a rodar no Sonnet 5 (prompt maior, adaptive
 // thinking). Sobrescreva com CLAUDE_MODEL no Railway se quiser trocar.
@@ -51,10 +49,7 @@ function authCheck(req, res, next) {
 // =============================================
 // DOCX → PDF conversion
 // =============================================
-// Fila serial: garante que apenas UMA conversão do LibreOffice rode por vez.
-// Dois processos `soffice` simultâneos colidem no perfil/threads e disparam
-// "osl::Thread::create failed" em containers (Railway).
-let converting = Promise.resolve();
+// A fila (uma conversão por vez), o prazo e a limpeza ficam em convert.js.
 
 // Um .docx é um ZIP: começa com "PK" e termina com o registro
 // End-Of-Central-Directory ("PK", nos últimos ~64KB). Sem o EOCD o
@@ -77,7 +72,7 @@ function inspectDocx(buf) {
   return { ok: true };
 }
 
-app.post("/convert", authCheck, (req, res) => {
+app.post("/convert", authCheck, async (req, res) => {
   const size = req.body ? req.body.length : 0;
   const check = inspectDocx(req.body);
   console.log(
@@ -90,30 +85,30 @@ app.post("/convert", authCheck, (req, res) => {
     });
   }
 
-  converting = converting.then(() => new Promise((resolve) => {
-    // fileName com extensão .docx: sem ela o soffice precisa adivinhar o
-    // formato pelo conteúdo e falha com "source file could not be loaded".
-    libre.convertWithOptions(req.body, "pdf", undefined, { fileName: "source.docx" }, (err, result) => {
-      if (err) {
-        const msg = String(err && err.message ? err.message : err);
-        console.error(`[CONVERT] Erro no soffice (${size} bytes):`, msg);
-        // O ZIP passou na checagem mas o soffice não abriu: conteúdo interno
-        // corrompido (document.xml quebrado etc.). Repetir não resolve → 422.
-        if (/source file could not be loaded/i.test(msg)) {
-          res.status(422).json({
-            error: `LibreOffice não conseguiu abrir o .docx (${size} bytes) — conteúdo corrompido ou não é um documento Word`,
-            bytes: size,
-          });
-        } else {
-          res.status(500).json({ error: "Conversion failed", detail: msg.slice(0, 300) });
-        }
-      } else {
-        res.set("Content-Type", "application/pdf");
-        res.send(result);
-      }
-      resolve();
-    });
-  }));
+  try {
+    const pdf = await convertDocx(req.body, () => res.destroyed);
+    res.set("Content-Type", "application/pdf");
+    res.send(pdf);
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (err.code === "cancelled") return;
+    console.error(`[CONVERT] Erro no soffice (${size} bytes):`, msg);
+    if (err.code === "bad_document") {
+      // O ZIP passou na checagem mas o soffice não abriu: conteúdo interno
+      // corrompido (document.xml quebrado etc.). Repetir não resolve → 422.
+      res.status(422).json({
+        error: `LibreOffice não conseguiu abrir o .docx (${size} bytes) — conteúdo corrompido ou não é um documento Word`,
+        bytes: size,
+      });
+    } else if (err.code === "busy") {
+      res.status(503).json({ error: msg });
+    } else {
+      res.status(err.code === "timeout" ? 504 : 500).json({ error: "Conversion failed", detail: msg.slice(0, 300) });
+      // Várias falhas seguidas = o container está ruim (memória, threads, disco):
+      // reinicia sozinho em vez de esperar alguém no painel.
+      if (stats.failuresInARow >= MAX_FAILURES_IN_A_ROW) restart(`${stats.failuresInARow} conversões falharam seguidas`);
+    }
+  }
 });
 
 // =============================================
@@ -726,8 +721,47 @@ ${content}`;
 // Health check
 // =============================================
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", model: CLAUDE_MODEL });
+  res.json({
+    status: restarting ? "restarting" : "ok",
+    model: CLAUDE_MODEL,
+    // Muda a cada início do processo: o CRM usa para saber que o reinício terminou.
+    startedAt: STARTED_AT,
+    memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+    // Sem o texto do último erro: esta rota é pública.
+    converter: {
+      waiting: stats.waiting, running: stats.running, ok: stats.ok, failed: stats.failed,
+      failuresInARow: stats.failuresInARow, lastOkAt: stats.lastOkAt, lastErrorAt: stats.lastErrorAt,
+    },
+  });
 });
+
+// =============================================
+// Reinício (botão do CRM ou falhas seguidas)
+// =============================================
+// Só encerra o processo: quem sobe de novo é o laço do Dockerfile, que não gasta
+// as 10 tentativas da política de reinício do Railway.
+const STARTED_AT = new Date().toISOString();
+const MAX_FAILURES_IN_A_ROW = 3;
+let restarting = false;
+
+function restart(reason) {
+  if (restarting) return;
+  restarting = true;
+  console.warn(`[RESTART] Reiniciando: ${reason}`);
+  // Meio segundo para a resposta em andamento sair.
+  setTimeout(() => process.exit(1), 500);
+}
+
+app.post("/admin/restart", (req, res) => {
+  // Sem chave configurada o authCheck libera tudo; reiniciar não pode ser público.
+  if (!API_KEY) return res.status(403).json({ error: "Chave do conversor não configurada no serviço" });
+  authCheck(req, res, () => {
+    res.status(202).json({ ok: true, startedAt: STARTED_AT });
+    restart("pedido pelo CRM");
+  });
+});
+
+cleanTemp().then((n) => { if (n) console.log(`[CONVERT] ${n} temporário(s) antigo(s) apagado(s)`); });
 
 app.listen(PORT,  () => {
   console.log(`docx-converter rodando na porta ${PORT}`);
